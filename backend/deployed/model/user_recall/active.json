@@ -1,0 +1,6 @@
+{
+  "version": "v1",
+  "path": "model/user_recall/v1/recall_model.pth",
+  "model_type": "youtube_dnn",
+  "framework": "pytorch"
+}

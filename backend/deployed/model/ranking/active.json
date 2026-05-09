@@ -1,0 +1,6 @@
+{
+  "version": "v1",
+  "path": "model/ranking/v1/ranking_model.pth",
+  "model_type": "deepfm",
+  "framework": "pytorch"
+}
