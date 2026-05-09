@@ -11,7 +11,7 @@ from offline.feature.preprocess_ranking import run_ranking_preprocessing
 from offline.feature.preprocess_retrieval import run_retrieval_preprocessing
 from offline.storage.local_deploy import deploy_local
 from offline.storage.redis_ingest import ingest_to_redis
-from offline.training.train_Deepfm import train_deepfm
+from offline.training.train_DCNv2 import train_dcnv2
 from offline.training.train_HSTU import train_hstu_recall
 from offline.training.train_youtubeDNN import train_youtubeDnn
 
@@ -43,7 +43,7 @@ def main() -> None:
     if "hstu_training" in steps:
         train_hstu_recall()
     if "ranking_training" in steps:
-        train_deepfm()
+        train_dcnv2()
     if "ingest" in steps:
         ingest_to_redis(flush=args.flush_redis)
     if "deploy" in steps:

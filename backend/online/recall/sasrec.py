@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -16,24 +16,52 @@ class SASRecRecallStrategy(RecallStrategy):
     def __init__(self):
         self.resource_manager = SASRecRecallResourceManager()
 
-    def preprocess_history(self, user_context: Dict[str, Any], max_hist_len: int) -> torch.Tensor:
+    @staticmethod
+    def _normalize_value(value: Any) -> Any:
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    def _encode_value(self, feature_name: str, value: Any) -> int:
+        encoder = self.resource_manager.encoders.get(feature_name)
+        if encoder is None:
+            return 0
+
+        normalized = self._normalize_value(value)
+        candidates = (normalized, str(normalized))
+        for candidate in candidates:
+            try:
+                return int(encoder.transform([candidate])[0]) + 1
+            except Exception:
+                continue
+        return 0
+
+    def preprocess_history(self, user_context: Dict[str, Any], max_hist_len: int) -> Tuple[torch.Tensor, torch.Tensor]:
         movie_encoder = self.resource_manager.encoders.get("movie_id")
         hist_movie_ids = user_context.get("hist_movie_ids", [])
-        encoded: List[int] = []
+        hist_ratings = user_context.get("hist_ratings", [])
+        encoded_movies: List[int] = []
+        encoded_ratings: List[int] = []
 
         if movie_encoder is not None:
-            for movie_id in hist_movie_ids:
-                try:
-                    encoded.append(int(movie_encoder.transform([str(movie_id)])[0]) + 1)
-                except Exception:
-                    try:
-                        encoded.append(int(movie_encoder.transform([movie_id])[0]) + 1)
-                    except Exception:
-                        continue
+            for idx, movie_id in enumerate(hist_movie_ids):
+                encoded_movie = self._encode_value("movie_id", movie_id)
+                if encoded_movie == 0:
+                    continue
 
-        encoded = encoded[-max_hist_len:]
-        encoded = [0] * (max_hist_len - len(encoded)) + encoded
-        return torch.tensor([encoded], dtype=torch.long, device=self.resource_manager.device)
+                encoded_movies.append(encoded_movie)
+                rating = hist_ratings[idx] if idx < len(hist_ratings) else 0
+                encoded_ratings.append(self._encode_value("rating", rating))
+
+        encoded_movies = encoded_movies[-max_hist_len:]
+        encoded_ratings = encoded_ratings[-max_hist_len:]
+        pad_len = max_hist_len - len(encoded_movies)
+        encoded_movies = [0] * pad_len + encoded_movies
+        encoded_ratings = [0] * pad_len + encoded_ratings
+        return (
+            torch.tensor([encoded_movies], dtype=torch.long, device=self.resource_manager.device),
+            torch.tensor([encoded_ratings], dtype=torch.long, device=self.resource_manager.device),
+        )
 
     def _recall_sync(self, user_features: Dict[str, Any], top_k: int) -> List[Dict[str, Any]]:
         if not self.resource_manager.is_ready:
@@ -41,12 +69,12 @@ class SASRecRecallStrategy(RecallStrategy):
 
         model = self.resource_manager.model
         assert model is not None
-        hist_movie_id = self.preprocess_history(user_features, model.max_seq_len)
+        hist_movie_id, hist_rating = self.preprocess_history(user_features, model.max_seq_len)
         if not torch.any(hist_movie_id.ne(0)):
             return []
 
         with torch.no_grad():
-            user_embedding = model.encode_sequence(hist_movie_id).cpu().numpy().reshape(-1)
+            user_embedding = model.encode_sequence(hist_movie_id, hist_rating).cpu().numpy().reshape(-1)
 
         item_embeddings = self.resource_manager.item_embeddings
         movie_ids = self.resource_manager.movie_ids

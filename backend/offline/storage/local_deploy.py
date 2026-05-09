@@ -106,14 +106,14 @@ def deploy_ranking_models(deploy_dir: Path) -> None:
     if _copy_if_exists(
         config.RANKING_MODEL_PATH,
         deploy_dir / "model" / "ranking" / "v1" / "ranking_model.pth",
-        "DeepFM ranking model",
+        "DCNv2 ranking model",
     ):
         _write_active_json(
             deploy_dir / "model" / "ranking" / "active.json",
             {
                 "version": "v1",
                 "path": "model/ranking/v1/ranking_model.pth",
-                "model_type": "deepfm",
+                "model_type": "dcnv2",
                 "framework": "pytorch",
             },
         )

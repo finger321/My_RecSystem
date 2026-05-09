@@ -152,7 +152,7 @@ async def recommend(
     
     推荐流水线:
     1. 从多个召回通道检索约100个多样化候选
-    2. 使用 DeepFM 模型进行 CTR 预估排序
+    2. 使用 DCNv2 模型进行 CTR 预估排序
     3. 返回 top-k 排序后的推荐结果
     
     Args:

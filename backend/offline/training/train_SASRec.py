@@ -15,32 +15,41 @@ from offline.feature.shared_vocab import encode_series, ensure_shared_vocab, loa
 from offline.models.SASRec import SASRec
 
 
+POSITIVE_RATING_THRESHOLD = 6.0
+RANDOM_NEGATIVES_PER_POSITIVE = 3
+
+
 @dataclass
 class SASRecDataBundle:
     train_df: pd.DataFrame
     val_df: pd.DataFrame
     movie_classes: np.ndarray
     num_items: int
+    num_ratings: int
 
 
 class SASRecDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, num_items: int, num_negatives: int):
+    def __init__(self, df: pd.DataFrame):
         self.histories = np.asarray(df["hist_movie_id"].tolist(), dtype=np.int64)
-        self.targets = np.asarray(df["target_movie_id"].values, dtype=np.int64)
-        self.num_items = num_items
-        self.num_negatives = num_negatives
+        self.hist_ratings = np.asarray(df["hist_rating"].tolist(), dtype=np.int64)
+        self.candidate_ids = np.asarray(df["candidate_movie_id"].values, dtype=np.int64)
+        self.labels = np.asarray(df["label"].values, dtype=np.float32)
+
+        if self.histories.shape != self.hist_ratings.shape:
+            raise ValueError(
+                f"hist_movie_id shape {self.histories.shape} does not match "
+                f"hist_rating shape {self.hist_ratings.shape}"
+            )
 
     def __len__(self) -> int:
-        return len(self.targets)
+        return len(self.labels)
 
     def __getitem__(self, idx: int):
-        target = int(self.targets[idx])
-        negatives = np.random.randint(1, self.num_items + 1, size=self.num_negatives, dtype=np.int64)
-        negatives[negatives == target] = (target % self.num_items) + 1
         return (
             torch.as_tensor(self.histories[idx], dtype=torch.long),
-            torch.tensor(target, dtype=torch.long),
-            torch.as_tensor(negatives, dtype=torch.long),
+            torch.as_tensor(self.hist_ratings[idx], dtype=torch.long),
+            torch.tensor(int(self.candidate_ids[idx]), dtype=torch.long),
+            torch.tensor(float(self.labels[idx]), dtype=torch.float32),
         )
 
 
@@ -49,38 +58,83 @@ def _pad_left(values: list[int], max_len: int) -> list[int]:
     return [0] * (max_len - len(values)) + values
 
 
+def _sample_unseen_items(
+    rng: np.random.Generator,
+    num_items: int,
+    seen_items: set[int],
+    sample_size: int,
+) -> list[int]:
+    if sample_size <= 0:
+        return []
+
+    samples = []
+    max_attempts = sample_size * 20
+    attempts = 0
+    while len(samples) < sample_size and attempts < max_attempts:
+        candidate = int(rng.integers(1, num_items + 1))
+        attempts += 1
+        if candidate in seen_items:
+            continue
+        samples.append(candidate)
+    return samples
+
+
 def load_sasrec_data(data_path: str, max_seq_len: int, drop_short: int = 3) -> SASRecDataBundle:
     data = pd.read_csv(data_path)
-    if "movie_id" not in data or "user_id" not in data or "timestamp" not in data:
-        raise ValueError("SASRec training data must contain user_id, movie_id, and timestamp columns")
+    required_cols = {"user_id", "movie_id", "rating", "timestamp"}
+    missing_cols = required_cols - set(data.columns)
+    if missing_cols:
+        raise ValueError(f"SASRec training data is missing required columns: {sorted(missing_cols)}")
 
     vocab_dict, _ = ensure_shared_vocab(sync_legacy_paths=True)
+    data["raw_rating"] = pd.to_numeric(data["rating"], errors="raise")
     data["movie_id"] = encode_series(data["movie_id"], vocab_dict, "movie_id")
     data["user_id"] = encode_series(data["user_id"], vocab_dict, "user_id")
+    data["rating"] = encode_series(data["rating"], vocab_dict, "rating")
     data = data.sort_values(["user_id", "timestamp"])
+    num_items = len(vocab_dict["movie_id"])
+    rng = np.random.default_rng(2026)
 
     train_rows = []
     val_rows = []
     for user_id, hist in tqdm.tqdm(data.groupby("user_id"), desc="build sasrec recall samples"):
         item_ids = hist["movie_id"].tolist()
+        ratings = hist["rating"].tolist()
+        raw_ratings = hist["raw_rating"].tolist()
+        seen_items = set(item_ids)
         if len(item_ids) < drop_short:
             continue
         for i in range(1, len(item_ids)):
+            label = 1.0 if float(raw_ratings[i]) > POSITIVE_RATING_THRESHOLD else 0.0
             row = {
                 "user_id": user_id,
                 "hist_movie_id": _pad_left(item_ids[:i], max_seq_len),
-                "target_movie_id": item_ids[i],
+                "hist_rating": _pad_left(ratings[:i], max_seq_len),
+                "candidate_movie_id": item_ids[i],
+                "label": label,
             }
             if i == len(item_ids) - 1:
                 val_rows.append(row)
             else:
                 train_rows.append(row)
+                if label > 0:
+                    for neg_item_id in _sample_unseen_items(
+                        rng,
+                        num_items=num_items,
+                        seen_items=seen_items,
+                        sample_size=RANDOM_NEGATIVES_PER_POSITIVE,
+                    ):
+                        neg_row = row.copy()
+                        neg_row["candidate_movie_id"] = neg_item_id
+                        neg_row["label"] = 0.0
+                        train_rows.append(neg_row)
 
     return SASRecDataBundle(
         train_df=pd.DataFrame(train_rows),
         val_df=pd.DataFrame(val_rows),
         movie_classes=np.asarray(vocab_dict["movie_id"]),
-        num_items=len(vocab_dict["movie_id"]),
+        num_items=num_items,
+        num_ratings=len(vocab_dict["rating"]),
     )
 
 
@@ -102,20 +156,13 @@ def train_sasrec_recall() -> None:
     data_path = config.data_path / "merged_data.csv"
     bundle = load_sasrec_data(str(data_path), max_seq_len=config.MAX_SEQ_LEN, drop_short=3)
 
-    train_dataset = SASRecDataset(
-        bundle.train_df,
-        num_items=bundle.num_items,
-        num_negatives=config.SASREC_NEG_SAMPLE_SIZE,
-    )
-    val_dataset = SASRecDataset(
-        bundle.val_df,
-        num_items=bundle.num_items,
-        num_negatives=config.SASREC_NEG_SAMPLE_SIZE,
-    )
+    train_dataset = SASRecDataset(bundle.train_df)
+    val_dataset = SASRecDataset(bundle.val_df)
 
     model = SASRec(
         num_items=bundle.num_items,
         max_seq_len=config.MAX_SEQ_LEN,
+        num_ratings=bundle.num_ratings,
         d_model=config.SASREC_EMB_DIM,
         num_heads=config.SASREC_NUM_HEADS,
         num_layers=config.SASREC_NUM_LAYERS,
@@ -134,14 +181,14 @@ def train_sasrec_recall() -> None:
         model.train()
         total_loss = 0.0
         batch_count = 0
-        for hist_movie_id, target_ids, neg_ids in tqdm.tqdm(train_loader, desc="train", mininterval=1.0):
+        for hist_movie_id, hist_rating, candidate_ids, labels in tqdm.tqdm(train_loader, desc="train", mininterval=1.0):
             hist_movie_id = hist_movie_id.to(device)
-            target_ids = target_ids.to(device)
-            neg_ids = neg_ids.to(device)
-            labels = torch.zeros(hist_movie_id.size(0), dtype=torch.long, device=device)
+            hist_rating = hist_rating.to(device)
+            candidate_ids = candidate_ids.to(device)
+            labels = labels.to(device)
 
-            logits = model(hist_movie_id, target_ids, neg_ids)
-            loss = F.cross_entropy(logits, labels)
+            logits = model.score_items(hist_movie_id, candidate_ids, hist_rating)
+            loss = F.binary_cross_entropy_with_logits(logits, labels)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -154,12 +201,13 @@ def train_sasrec_recall() -> None:
         val_loss = 0.0
         val_count = 0
         with torch.no_grad():
-            for hist_movie_id, target_ids, neg_ids in val_loader:
+            for hist_movie_id, hist_rating, candidate_ids, labels in val_loader:
                 hist_movie_id = hist_movie_id.to(device)
-                target_ids = target_ids.to(device)
-                neg_ids = neg_ids.to(device)
-                labels = torch.zeros(hist_movie_id.size(0), dtype=torch.long, device=device)
-                val_loss += F.cross_entropy(model(hist_movie_id, target_ids, neg_ids), labels).item()
+                hist_rating = hist_rating.to(device)
+                candidate_ids = candidate_ids.to(device)
+                labels = labels.to(device)
+                logits = model.score_items(hist_movie_id, candidate_ids, hist_rating)
+                val_loss += F.binary_cross_entropy_with_logits(logits, labels).item()
                 val_count += 1
         print("val loss:", val_loss / max(val_count, 1))
 
@@ -170,6 +218,7 @@ def train_sasrec_recall() -> None:
         "model_config": {
             "num_items": bundle.num_items,
             "max_seq_len": config.MAX_SEQ_LEN,
+            "num_ratings": bundle.num_ratings,
             "d_model": config.SASREC_EMB_DIM,
             "num_heads": config.SASREC_NUM_HEADS,
             "num_layers": config.SASREC_NUM_LAYERS,

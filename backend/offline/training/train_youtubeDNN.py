@@ -27,8 +27,10 @@ from typing import Any, Dict
 
 
 MERGED_DATA_PATH = config.data_path / "merged_data.csv"
-DATA_CACHE_PATH = config.data_path / "data_cache.npy"
+DATA_CACHE_PATH = config.data_path / "youtube_dnn_data_cache_with_rating.npy"
 RAW_ID_MAPS_PATH = config.data_path / "raw_id_maps.npy"
+SEQ_MAX_LEN = 50
+REQUIRED_SAMPLE_KEYS = ("hist_movie_id", "hist_rating", "movie_id", "neg_items")
 
 
 def _build_encoder(series: pd.Series, preset_classes: np.ndarray | None = None) -> LabelEncoder:
@@ -54,11 +56,74 @@ def _save_recall_vocab(encoders: Dict[str, LabelEncoder]) -> None:
     print(f"saved recall feature dict -> {config.FEATURE_DICT_PATH}")
 
 
+def _validate_sample_frames(df_train: pd.DataFrame, df_test: pd.DataFrame) -> None:
+    """Make sure interaction attributes are really included in sequence samples."""
+    required_cols = {"hist_movie_id", "hist_rating", "histlen_movie_id", "neg_items"}
+    for frame_name, frame in (("df_train", df_train), ("df_test", df_test)):
+        missing_cols = required_cols - set(frame.columns)
+        if missing_cols:
+            raise ValueError(f"{frame_name} is missing required YouTubeDNN sample columns: {sorted(missing_cols)}")
+
+        bad_lengths = frame[
+            frame["hist_movie_id"].map(len) != frame["hist_rating"].map(len)
+        ]
+        if not bad_lengths.empty:
+            raise ValueError(
+                f"{frame_name} has mismatched hist_movie_id/hist_rating lengths, "
+                f"first bad row index: {bad_lengths.index[0]}"
+            )
+
+
+def _validate_model_inputs(x_train: dict, x_test: dict) -> None:
+    """Validate padded model inputs before training or using cached samples."""
+    for input_name, inputs in (("x_train", x_train), ("x_test", x_test)):
+        missing_keys = [key for key in REQUIRED_SAMPLE_KEYS if key not in inputs]
+        if missing_keys:
+            raise ValueError(f"{input_name} is missing required YouTubeDNN input keys: {missing_keys}")
+
+        hist_movie_shape = np.asarray(inputs["hist_movie_id"]).shape
+        hist_rating_shape = np.asarray(inputs["hist_rating"]).shape
+        if hist_movie_shape != hist_rating_shape:
+            raise ValueError(
+                f"{input_name} hist_movie_id shape {hist_movie_shape} does not match "
+                f"hist_rating shape {hist_rating_shape}"
+            )
+
+
+def _build_youtube_dnn_samples(
+    data: pd.DataFrame,
+    user_profile: pd.DataFrame,
+    item_profile: pd.DataFrame,
+    user_col: str,
+    item_col: str,
+) -> tuple[dict, np.ndarray, dict]:
+    """Build YouTubeDNN list-wise samples with both item and rating histories."""
+    df_train, df_test = generate_seq_feature_match(
+        data,
+        user_col,
+        item_col,
+        time_col="timestamp",
+        item_attribute_cols=["rating"],
+        sample_method=1,
+        mode=2,
+        neg_ratio=3,
+        min_item=0,
+    )
+    _validate_sample_frames(df_train, df_test)
+
+    x_train = gen_model_input(df_train, user_profile, user_col, item_profile, item_col, seq_max_len=SEQ_MAX_LEN)
+    y_train = np.zeros(df_train.shape[0], dtype=np.int64)
+    x_test = gen_model_input(df_test, user_profile, user_col, item_profile, item_col, seq_max_len=SEQ_MAX_LEN)
+    _validate_model_inputs(x_train, x_test)
+    print("YouTubeDNN samples include hist_rating:", np.asarray(x_train["hist_rating"]).shape)
+    return x_train, y_train, x_test
+
+
 def get_movielens_data(data_path: Path, load_cache: bool = False):
     data = pd.read_csv(data_path)
     print(data.keys())
     data["cate_id"] = data["genres"].apply(lambda x: x.split("|")[0])
-    sparse_features = ["user_id", "movie_id", "gender", "age", "occupation", "zip_code", "cate_id"]
+    sparse_features = ["user_id", "movie_id", "gender", "age", "occupation", "zip_code", "rating", "cate_id"]
     user_col, item_col = "user_id", "movie_id"
 
     vocab_dict, feature_dict = ensure_shared_vocab(sync_legacy_paths=True)
@@ -92,30 +157,32 @@ def get_movielens_data(data_path: Path, load_cache: bool = False):
     item_profile = data[["movie_id", "cate_id"]].drop_duplicates("movie_id")
     print(len(item_profile["movie_id"]))
 
+    use_cache = False
     if load_cache and DATA_CACHE_PATH.exists():
         x_train, y_train, x_test = np.load(DATA_CACHE_PATH, allow_pickle=True)
-    else:
-        # mode=2 means list-wise negative samples stored in "neg_items"
-        df_train, df_test = generate_seq_feature_match(
+        try:
+            _validate_model_inputs(x_train, x_test)
+            use_cache = True
+            print(f"loaded YouTubeDNN samples from cache -> {DATA_CACHE_PATH}")
+        except ValueError as exc:
+            print(f"ignore stale YouTubeDNN cache: {exc}")
+
+    if not use_cache:
+        x_train, y_train, x_test = _build_youtube_dnn_samples(
             data,
+            user_profile,
+            item_profile,
             user_col,
             item_col,
-            time_col="timestamp",
-            item_attribute_cols=[],
-            sample_method=1,
-            mode=2,
-            neg_ratio=3,
-            min_item=0,
         )
-        x_train = gen_model_input(df_train, user_profile, user_col, item_profile, item_col, seq_max_len=50)
-        y_train = np.array([0] * df_train.shape[0])
-        x_test = gen_model_input(df_test, user_profile, user_col, item_profile, item_col, seq_max_len=50)
         np.save(DATA_CACHE_PATH, np.array((x_train, y_train, x_test), dtype=object))
+        print(f"saved YouTubeDNN samples cache -> {DATA_CACHE_PATH}")
 
     user_cols = ['user_id', 'gender', 'age', 'occupation', 'zip_code']
     item_cols = ['movie_id', "cate_id", 'isAdult', 'startYear']
     user_features = [SparseFeature(name, vocab_size=feature_max_idx[name], embed_dim=16) for name in user_cols]
     user_features += [SequenceFeature("hist_movie_id", vocab_size=feature_max_idx["movie_id"], embed_dim=16, pooling="mean", shared_with="movie_id")]
+    user_features += [SequenceFeature("hist_rating", vocab_size=feature_max_idx["rating"], embed_dim=16, pooling="mean")]
 
     item_features = [SparseFeature('movie_id', vocab_size=feature_max_idx['movie_id'], embed_dim=16)]
     neg_item_feature = [SequenceFeature('neg_items', vocab_size=feature_max_idx['movie_id'], embed_dim=16, pooling="concat", shared_with="movie_id")]

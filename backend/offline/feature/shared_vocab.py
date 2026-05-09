@@ -13,7 +13,8 @@ from offline.config import config
 
 USER_FEATURES = ["user_id", "gender", "age", "occupation", "zip_code"]
 MOVIE_FEATURES = ["movie_id", "genres", "isAdult", "startYear"]
-SHARED_FEATURES = USER_FEATURES + MOVIE_FEATURES
+INTERACTION_FEATURES = ["rating"]
+SHARED_FEATURES = USER_FEATURES + MOVIE_FEATURES + INTERACTION_FEATURES
 
 
 def _as_canonical_series(values: Iterable[Any]) -> pd.Series:
@@ -37,6 +38,8 @@ def _fit_classes(values: Iterable[Any]) -> np.ndarray:
     return encoder.classes_
 
 
+
+# 确保columns 中的特征在df中都存在
 def _required_columns(df: pd.DataFrame, columns: list[str], table_name: str) -> None:
     missing = [col for col in columns if col not in df.columns]
     if missing:
@@ -65,7 +68,7 @@ def build_shared_vocab_dict(
 
     _required_columns(users, USER_FEATURES, "users")
     _required_columns(movies, MOVIE_FEATURES, "movies")
-    _required_columns(ratings, ["user_id", "movie_id"], "ratings")
+    _required_columns(ratings, ["user_id", "movie_id", "rating"], "ratings")
 
     vocab_dict = {
         "user_id": _fit_classes(users["user_id"]),
@@ -77,6 +80,7 @@ def build_shared_vocab_dict(
         "genres": _fit_classes(_genre_values(movies["genres"])),
         "isAdult": _fit_classes(movies["isAdult"].fillna(False)),
         "startYear": _fit_classes(movies["startYear"].fillna(0)),
+        "rating": _fit_classes(ratings["rating"]),
     }
 
     _validate_coverage(vocab_dict, users, movies, ratings)
@@ -131,7 +135,10 @@ def load_shared_feature_dict() -> dict[str, int]:
 
 def ensure_shared_vocab(sync_legacy_paths: bool = True) -> tuple[dict[str, np.ndarray], dict[str, int]]:
     if config.SHARED_VOCAB_DICT_PATH.exists() and config.SHARED_FEATURE_DICT_PATH.exists():
-        return load_shared_vocab(), load_shared_feature_dict()
+        vocab_dict = load_shared_vocab()
+        feature_dict = load_shared_feature_dict()
+        if all(feature in vocab_dict for feature in SHARED_FEATURES):
+            return vocab_dict, feature_dict
 
     vocab_dict = build_shared_vocab_dict()
     feature_dict = save_shared_vocab(vocab_dict, sync_legacy_paths=sync_legacy_paths)

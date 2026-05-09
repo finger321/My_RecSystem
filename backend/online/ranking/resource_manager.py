@@ -180,5 +180,9 @@ class RankingResourceManager:
 
     @property
     def is_ready(self) -> bool:
-        self._ensure_resources_loaded()
+        try:
+            self._ensure_resources_loaded()
+        except Exception as exc:
+            logger.warning("Ranking model is not ready: %s", exc)
+            return False
         return self.ranking_model is not None and len(self.encoders) > 0

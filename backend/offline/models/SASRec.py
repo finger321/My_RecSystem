@@ -61,6 +61,7 @@ class SASRec(nn.Module):
         self,
         num_items: int,
         max_seq_len: int,
+        num_ratings: int = 0,
         d_model: int = 64,
         num_heads: int = 4,
         num_layers: int = 2,
@@ -74,6 +75,7 @@ class SASRec(nn.Module):
 
         self.num_items = num_items
         self.max_seq_len = max_seq_len
+        self.num_ratings = num_ratings
         self.d_model = d_model
         self.num_heads = num_heads
         self.num_layers = num_layers
@@ -82,6 +84,11 @@ class SASRec(nn.Module):
         self.padding_idx = padding_idx
 
         self.item_embedding = nn.Embedding(num_items + 1, d_model, padding_idx=padding_idx)
+        self.rating_embedding = (
+            nn.Embedding(num_ratings + 1, d_model, padding_idx=padding_idx)
+            if num_ratings > 0
+            else None
+        )
         self.position_embedding = nn.Embedding(max_seq_len, d_model)
         self.embedding_dropout = nn.Dropout(dropout_rate)
         self.blocks = nn.ModuleList(
@@ -92,19 +99,29 @@ class SASRec(nn.Module):
 
     def reset_parameters(self) -> None:
         nn.init.normal_(self.item_embedding.weight, mean=0.0, std=0.02)
+        if self.rating_embedding is not None:
+            nn.init.normal_(self.rating_embedding.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.position_embedding.weight, mean=0.0, std=1.0 / math.sqrt(self.d_model))
         with torch.no_grad():
             self.item_embedding.weight[self.padding_idx].zero_()
+            if self.rating_embedding is not None:
+                self.rating_embedding.weight[self.padding_idx].zero_()
 
-    def encode_sequence(self, hist_movie_id: torch.Tensor) -> torch.Tensor:
+    def encode_sequence(self, hist_movie_id: torch.Tensor, hist_rating: torch.Tensor | None = None) -> torch.Tensor:
         batch_size, seq_len = hist_movie_id.shape
         if seq_len > self.max_seq_len:
             hist_movie_id = hist_movie_id[:, -self.max_seq_len :]
+            if hist_rating is not None:
+                hist_rating = hist_rating[:, -self.max_seq_len :]
             seq_len = self.max_seq_len
 
         valid_mask = hist_movie_id.ne(self.padding_idx)
         positions = torch.arange(seq_len, device=hist_movie_id.device).unsqueeze(0).expand(batch_size, -1)
         x = self.item_embedding(hist_movie_id) * math.sqrt(self.d_model)
+        if self.rating_embedding is not None:
+            if hist_rating is None:
+                hist_rating = torch.zeros_like(hist_movie_id)
+            x = x + self.rating_embedding(hist_rating)
         x = self.embedding_dropout(x + self.position_embedding(positions))
         x = x * valid_mask.unsqueeze(-1).to(x.dtype)
 
@@ -125,13 +142,25 @@ class SASRec(nn.Module):
     def get_item_embeddings(self, item_ids: torch.Tensor) -> torch.Tensor:
         return F.normalize(self.item_embedding(item_ids), p=2, dim=-1)
 
+    def score_items(
+        self,
+        hist_movie_id: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        hist_rating: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        user_embeddings = self.encode_sequence(hist_movie_id, hist_rating)
+        candidate_embeddings = self.get_item_embeddings(candidate_ids)
+        logits = torch.sum(user_embeddings * candidate_embeddings, dim=-1)
+        return logits / self.temperature
+
     def forward(
         self,
         hist_movie_id: torch.Tensor,
         target_ids: torch.Tensor,
         neg_ids: torch.Tensor,
+        hist_rating: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        user_embeddings = self.encode_sequence(hist_movie_id)
+        user_embeddings = self.encode_sequence(hist_movie_id, hist_rating)
         positive_embeddings = self.get_item_embeddings(target_ids).unsqueeze(1)
         negative_embeddings = self.get_item_embeddings(neg_ids)
         candidate_embeddings = torch.cat([positive_embeddings, negative_embeddings], dim=1)

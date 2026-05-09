@@ -321,7 +321,7 @@ class RecommendationPipeline:
         """
         阶段 2: CTR 预估精排
         
-        使用 DeepFM 模型对候选进行排序。
+        使用 DCNv2 模型对候选进行排序。
         如果精排不可用，回退到召回分数。
         """
         # 如果禁用或未就绪，跳过精排

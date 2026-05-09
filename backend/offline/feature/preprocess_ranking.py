@@ -35,6 +35,9 @@ from offline.feature.shared_vocab import (
 )
 
 
+POSITIVE_RATING_THRESHOLD = 6.0
+
+
 def load_raw_data():
     """加载原始 MovieLens 数据文件"""
     print("加载原始数据...")
@@ -389,11 +392,8 @@ def process_features_for_ranking(df_movies, df_ratings, df_users):
     df_movies["isAdult_encoded"] = encode_series(df_movies["isAdult"], vocab_dict, "isAdult")
     df_movies["startYear_encoded"] = encode_series(df_movies["startYear"], vocab_dict, "startYear")
 
-    user_avg_ratings = df_ratings.groupby("user_id")["rating"].mean().reset_index()
-    user_avg_ratings.columns = ["user_id", "user_avg_rating"]
-    df_ratings = df_ratings.merge(user_avg_ratings, on="user_id", how="left")
-    df_ratings["conversion"] = (df_ratings["rating"] >= df_ratings["user_avg_rating"]).astype(int)
-    df_ratings["click"] = (df_ratings["rating"] >= df_ratings["user_avg_rating"] - 1).astype(int)
+    df_ratings["conversion"] = (df_ratings["rating"] > POSITIVE_RATING_THRESHOLD).astype(int)
+    df_ratings["click"] = df_ratings["conversion"]
     df_ratings["exposure"] = 1
     df_ratings["is_click"] = df_ratings["click"]
 

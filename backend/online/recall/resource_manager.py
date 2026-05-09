@@ -135,6 +135,15 @@ class RecallResourceManager:
                 shared_with="movie_id",
             )
         )
+        if "rating" in self.encoders:
+            user_features.append(
+                SequenceFeature(
+                    "hist_rating",
+                    vocab_size=vocab_size("rating"),
+                    embed_dim=16,
+                    pooling="mean",
+                )
+            )
 
         item_features = [SparseFeature("movie_id", vocab_size=vocab_size("movie_id"), embed_dim=16)]
         neg_item_features = [

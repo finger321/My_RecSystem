@@ -6,7 +6,6 @@
 # - 可以用 round-robin 或按分数融合
 # Hint:
 # - 先 1 条召回链路跑通，再扩展到多路
-from .resource_manager import RecallResourceManager
 import redis
 import logging
 from typing import List, Dict, Any, Optional
@@ -14,7 +13,6 @@ import asyncio
 from app.config import settings
 from .base import RecallStrategy
 from .trending import GlobalTrendingRecallStrategy, UserPreferenceRecallStrategy
-from .youtubednn import YouTubeDNNRecallStrategy
 from .hstu import HSTURecallStrategy
 from .sasrec import SASRecRecallStrategy
 logger = logging.getLogger(__name__)
@@ -33,7 +31,8 @@ class RecallService:
         if self.initialized:
             return
         
-        self.resource_manager = RecallResourceManager()
+        self._movie_genre_map: Dict[Any, List[str]] = {}
+        self.redis_client = None
 
         try:
             self.redis_client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
@@ -44,8 +43,7 @@ class RecallService:
         self.strategies: List[RecallStrategy] = [
             UserPreferenceRecallStrategy(),
             SASRecRecallStrategy(),
-            HSTURecallStrategy(),
-            YouTubeDNNRecallStrategy(),
+            #HSTURecallStrategy(),
             # ItemEmbeddingRecallStrategy(),
             # GlobalTrendingRecallStrategy(),
         ]
@@ -167,10 +165,13 @@ class RecallService:
         return self._merge_results_round_robin(results_list, top_k)
     @property
     def movie_genre_map(self):
-        return self.resource_manager.movie_genre_map
+        return self._movie_genre_map
 
     def set_movie_genre_map(self, movies):
-        self.resource_manager.set_movie_genre_map(movies)
+        self._movie_genre_map = {
+            movie.movie_id: movie.genres if isinstance(movie.genres, list) else str(movie.genres).split("|")
+            for movie in movies
+        }
 
 # 单例访问器
 _recall_service: Optional[RecallService] = None
