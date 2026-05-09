@@ -68,6 +68,11 @@ class Config:
     SASREC_ITEM_EMB_PATH = data_path / "sasrec_item_embeddings.npy"
     SASREC_MOVIE_IDS_PATH = data_path / "sasrec_movie_ids.npy"
 
+    # Multimodal item embeddings
+    MOVIE_MULTIMODAL_EMB_PATH = data_path / "movie_multimodal_embeddings.npy"
+    MOVIE_MULTIMODAL_IDS_PATH = data_path / "movie_multimodal_movie_ids.npy"
+    MOVIE_MULTIMODAL_META_PATH = data_path / "movie_multimodal_embeddings_meta.json"
+
     # DeepFM ranking artifacts
     RANKING_TRAIN_DATA_PATH = data_path / "ranking_train_eval_sample.pkl"
     RANKING_FEATURE_DICT_PATH = data_path / "ranking_feature_dict.pkl"
